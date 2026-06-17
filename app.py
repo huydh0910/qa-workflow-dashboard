@@ -6,11 +6,12 @@ import streamlit as st
 API_URL = "http://localhost:8000"
 
 STATUS_CONFIG = {
-    "pending":   {"icon": "⬜", "color": "#888888", "label": "Pending"},
-    "running":   {"icon": "🔵", "color": "#1E90FF", "label": "Running..."},
-    "completed": {"icon": "✅", "color": "#00C851", "label": "Completed"},
-    "failed":    {"icon": "❌", "color": "#FF4444", "label": "Failed"},
-    "skipped":   {"icon": "⏭️", "color": "#AAAAAA", "label": "Skipped"},
+    "pending":            {"icon": "⬜", "color": "#888888", "label": "Pending"},
+    "running":            {"icon": "🔵", "color": "#1E90FF", "label": "Running..."},
+    "completed":          {"icon": "✅", "color": "#00C851", "label": "Completed"},
+    "failed":             {"icon": "❌", "color": "#FF4444", "label": "Failed"},
+    "skipped":            {"icon": "⏭️", "color": "#AAAAAA", "label": "Skipped"},
+    "awaiting_approval":  {"icon": "🔶", "color": "#FF8C00", "label": "Awaiting Approval"},
 }
 
 LOG_COLORS = {
@@ -81,11 +82,12 @@ st.markdown("""
         background: #1a1a1a;
         margin: 4px 0;
     }
-    .step-pending  { border-left-color: #555; }
-    .step-running  { border-left-color: #1E90FF; background: #0d1b2e; }
-    .step-completed{ border-left-color: #00C851; }
-    .step-failed   { border-left-color: #FF4444; background: #2e0d0d; }
-    .step-skipped  { border-left-color: #555; opacity: 0.6; }
+    .step-pending            { border-left-color: #555; }
+    .step-running            { border-left-color: #1E90FF; background: #0d1b2e; }
+    .step-completed          { border-left-color: #00C851; }
+    .step-failed             { border-left-color: #FF4444; background: #2e0d0d; }
+    .step-skipped            { border-left-color: #555; opacity: 0.6; }
+    .step-awaiting_approval  { border-left-color: #FF8C00; background: #1e1400; }
 
     .hitl-badge {
         background: #FF8C00; color: #fff;
@@ -174,19 +176,24 @@ if status is None:
     st.code("python api.py", language="bash")
     st.stop()
 
-current_run  = status.get("current_run")
-is_running   = current_run is not None
-steps        = status.get("steps", {})
-step_order   = status.get("step_order", [])
-step_labels  = status.get("step_labels", {})
-step_agents  = status.get("step_agents", {})
-step_hitl    = status.get("step_hitl", {})
-jira_ticket  = status.get("jira_ticket") or "—"
-scenario     = status.get("scenario", "A")
+current_run       = status.get("current_run")
+is_running        = current_run is not None
+steps_data        = status.get("steps", {})
+step_order        = status.get("step_order", [])
+step_labels       = status.get("step_labels", {})
+step_agents       = status.get("step_agents", {})
+step_hitl         = status.get("step_hitl", {})
+hitl_descriptions = status.get("hitl_descriptions", {})
+jira_ticket       = status.get("jira_ticket") or "—"
+scenario          = status.get("scenario", "A")
+
+# Detect if workflow is paused at a HITL gate
+awaiting_steps = [n for n, s in steps_data.items() if s["status"] == "awaiting_approval"]
+is_awaiting    = len(awaiting_steps) > 0
 
 st.title("🤖 QA AI Workflow Dashboard")
 
-n_completed = sum(1 for s in steps.values() if s["status"] == "completed")
+n_completed = sum(1 for s in steps_data.values() if s["status"] == "completed")
 n_total     = len(step_order)
 pct         = int((n_completed / n_total) * 100) if n_total else 0
 
@@ -202,7 +209,10 @@ with col_info:
         f'<div class="progress-bar-bg"><div class="progress-bar-fill" style="width:{pct}%"></div></div>',
         unsafe_allow_html=True,
     )
-    if is_running:
+    if is_awaiting:
+        cp = step_hitl.get(awaiting_steps[0], "HITL")
+        st.warning(f"Paused at **{cp}** — review the checkpoint below and click Approve or Reject.", icon="🔶")
+    elif is_running:
         st.info(f"Running: **{current_run}**", icon="⏳")
 
 with col_btns:
@@ -231,7 +241,7 @@ st.divider()
 st.subheader("Workflow Steps")
 
 for step_name in step_order:
-    step         = steps.get(step_name, {})
+    step         = steps_data.get(step_name, {})
     step_status  = step.get("status", "pending")
     cfg_ui       = STATUS_CONFIG.get(step_status, STATUS_CONFIG["pending"])
     label        = step_labels.get(step_name, step_name)
@@ -240,11 +250,16 @@ for step_name in step_order:
     duration     = step.get("duration")
     hitl_pending = step.get("hitl_pending")
 
-    hitl_html  = f'<span class="hitl-badge">{hitl_pending}</span>' if hitl_pending else ""
-    agent_html = f'<span class="agent-badge">{agent}</span>' if agent else ""
-    dur_html   = f'<span class="duration-text">{duration}s</span>' if duration else ""
-    hitl_info  = (f' → <span style="color:#FF8C00;font-size:11px">{hitl_key} required</span>'
-                  if hitl_key else "")
+    hitl_html    = f'<span class="hitl-badge">{hitl_pending}</span>' if hitl_pending else ""
+    agent_html   = f'<span class="agent-badge">{agent}</span>' if agent else ""
+    dur_html     = f'<span class="duration-text">{duration}s</span>' if duration else ""
+    hitl_info    = (f' → <span style="color:#FF8C00;font-size:11px">{hitl_key} required</span>'
+                    if hitl_key else "")
+    current_task = step.get("current_task")
+    task_html    = (
+        f'<div style="color:#6699cc;font-size:11px;margin-top:4px;font-style:italic">↳ {current_task}</div>'
+        if current_task and step_status == "running" else ""
+    )
 
     col_icon, col_label, col_btn = st.columns([1, 7, 2])
 
@@ -256,10 +271,15 @@ for step_name in step_order:
     with col_label:
         st.markdown(
             f'<div class="step-row step-{step_status}">'
+            f'<div style="flex:1;min-width:0">'
+            f'<div style="display:flex;align-items:center;gap:8px">'
             f'<span style="color:{cfg_ui["color"]};font-weight:600;font-size:14px">{label}</span>'
             f'{agent_html}{hitl_html}{dur_html}'
             f'<span style="color:{cfg_ui["color"]};font-size:12px;margin-left:auto">'
             f'{cfg_ui["label"]}{hitl_info}</span>'
+            f'</div>'
+            f'{task_html}'
+            f'</div>'
             f'</div>',
             unsafe_allow_html=True,
         )
@@ -270,6 +290,43 @@ for step_name in step_order:
                 st.error(result["error"])
             else:
                 st.rerun()
+
+    # ── HITL approval panel ───────────────────────────────────────────────────
+    if step_status == "awaiting_approval":
+        cp_label    = hitl_pending or hitl_key or "HITL"
+        description = hitl_descriptions.get(cp_label, "Review the completed step output before continuing.")
+
+        _, col_panel = st.columns([1, 9])
+        with col_panel:
+            with st.container(border=True):
+                st.markdown(f"#### 🔶 {cp_label} — Human Review Required")
+                st.markdown(description)
+                st.markdown("")
+
+                col_approve, col_reject, _ = st.columns([2, 2, 5])
+                with col_approve:
+                    if st.button(
+                        "✅ Approve — Continue",
+                        key=f"approve_{step_name}",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        result = api_post(f"/approve/{step_name}")
+                        if result and "error" in result:
+                            st.error(result["error"])
+                        else:
+                            st.rerun()
+                with col_reject:
+                    if st.button(
+                        "❌ Reject — Halt",
+                        key=f"reject_{step_name}",
+                        use_container_width=True,
+                    ):
+                        result = api_post(f"/reject/{step_name}")
+                        if result and "error" in result:
+                            st.error(result["error"])
+                        else:
+                            st.rerun()
 
 st.divider()
 
@@ -283,7 +340,7 @@ log_col, ctrl_col = st.columns([5, 1])
 
 with ctrl_col:
     log_limit    = st.selectbox("Show last", [50, 100, 200], index=1, key="log_limit")
-    auto_refresh = st.checkbox("Auto-refresh (3s)", value=is_running, key="auto_refresh")
+    auto_refresh = st.checkbox("Auto-refresh (3s)", value=is_running or is_awaiting, key="auto_refresh")
     st.button("Refresh now", key="manual_refresh")
 
 logs_data = api_get("/logs", {"limit": log_limit}) or {"logs": [], "total": 0}
@@ -316,6 +373,6 @@ with log_col:
 # Auto-refresh
 # ---------------------------------------------------------------------------
 
-if auto_refresh or is_running:
+if auto_refresh or is_running or is_awaiting:
     time.sleep(3)
     st.rerun()

@@ -36,28 +36,53 @@ Select the scenario in the sidebar before running:
 
 - **Run Full Workflow** button — executes all 8 phases in sequence; skips already-completed steps
 - **Trigger [Step]** buttons — re-run any individual phase in isolation
-- **Colored status indicators** per step: ⬜ Pending · 🔵 Running · ✅ Completed · ❌ Failed · ⏭️ Skipped
-- **HITL checkpoint badges** (orange) — appear on a step once it completes and awaits human approval
+- **Colored status indicators** per step: ⬜ Pending · 🔵 Running · ✅ Completed · ❌ Failed · ⏭️ Skipped · 🔶 Awaiting Approval
+- **Live sub-step progress** — while a step is running, a blue italic subtitle shows the current internal operation (e.g. *↳ Generating test cases with Claude...*)
+- **Blocking HITL checkpoint panel** — when a step finishes and requires human review, the workflow pauses and a bordered panel appears directly below that step showing the checkpoint label, a bullet-point checklist of what to review, and **Approve** / **Reject** buttons. Approve resumes the full workflow automatically; Reject halts it.
 - **Agent badges** — show which agent owns each phase
 - **Duration display** — seconds elapsed per step
-- **Progress bar** — overall workflow completion percentage
+- **Progress bar** — overall workflow completion percentage (counts fully approved steps only)
 - **Integration Status panel** (sidebar) — live 🟢/🔴 indicators showing which services are connected
 - **Live log panel** — newest-first, color-coded by level (info / success / warn / error), with step prefix
-- **Auto-refresh** — polls the API every 3 seconds while a workflow is running
+- **Auto-refresh** — polls the API every 3 seconds while a workflow is running or paused at a HITL gate
 - **Jira ticket + Scenario selector** — set context before running; persisted to `workflow_state.json`
 - **Reset** — clears all step statuses and logs back to pending
+
+### HITL checkpoint flow
+
+Phases 0–6 each end in `awaiting_approval` status rather than completing immediately. The full-workflow orchestrator (`_run_full_workflow`) pauses on an `asyncio.Event` after each phase. When you click **Approve** in the dashboard:
+
+1. `POST /approve/{step}` sets the step status to `completed` and fires the event.
+2. The background workflow task unblocks and starts the next phase automatically.
+3. If you click **Reject**, the step is set to `failed` and the workflow halts at that point.
+
+Single-step triggers (the **▶ Trigger** buttons) also enter `awaiting_approval` but do not auto-advance — use the Approve button to mark the step done, then trigger the next step manually.
+
+Each checkpoint includes a contextual checklist:
+
+| Checkpoint | What to verify |
+|---|---|
+| **CP-0** | Page title prefix, EC2 URL reachable, container hash, hosts file redirect |
+| **CP-1** | All ACs captured, edge cases and risk areas identified, scope boundaries correct |
+| **CP-2** | Test case AC coverage, automated/manual split, Zephyr plan created |
+| **CP-3** | Cypress spec logic, selector quality, tsc + ESLint clean |
+| **CP-5** | Failure triage (bug / flaky / env / script), healed selector patches reviewed |
+| **CP-6** | Bug summaries accurate, steps to reproduce clear, no duplicates |
+| **CP-7 + CP-8** | TeamCity green, Zephyr updated, Jira transitioned to QA Done |
 
 ### Backend capabilities (`api.py`)
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/status` | GET | Full workflow state: steps, statuses, durations, HITL flags |
+| `/status` | GET | Full workflow state: steps, statuses, durations, current sub-task, HITL flags + descriptions |
 | `/logs?limit=N` | GET | Last N log entries with timestamp, level, step, message |
 | `/health` | GET | Connection status for all 7 integrated services |
-| `/run/full` | POST | Run all 8 phases sequentially in an async background task |
+| `/run/full` | POST | Run all 8 phases sequentially; pauses at each HITL gate awaiting approval |
 | `/run/{step_name}` | POST | Run a single named phase in an async background task |
+| `/approve/{step_name}` | POST | Approve a HITL gate — sets step to `completed`, unblocks full workflow |
+| `/reject/{step_name}` | POST | Reject a HITL gate — sets step to `failed`, halts full workflow |
 | `/set-ticket` | POST | Set Jira ticket key and scenario for the current session |
-| `/reset` | POST | Reset all step statuses and logs |
+| `/reset` | POST | Reset all step statuses, logs, and pending approval events |
 
 State is persisted to `workflow_state.json` so the dashboard survives restarts. Logs are capped at 500 entries.
 
@@ -84,7 +109,7 @@ Every step degrades gracefully — if a credential is missing it logs `[SIMULATE
 ```
 qa-workflow-dashboard/
 ├── api.py                    # FastAPI backend — state machine, REST endpoints, step orchestration
-├── app.py                    # Streamlit frontend — UI, polling, log viewer, health indicators
+├── app.py                    # Streamlit frontend — UI, polling, log viewer, HITL panels
 ├── config.py                 # Loads .env; exposes all credentials + /health check
 ├── clients/
 │   ├── jira.py               # Jira REST API v3 (get ticket, post comment, create bug, transition)
@@ -153,19 +178,23 @@ streamlit run app.py
 
 ## Extending a step
 
-Each step module in `steps/` exports a single `async def run(ticket, scenario, cfg, log, set_status)` function. To add real logic or extend an existing phase, edit the relevant file directly. The two helpers available everywhere:
+Each step module in `steps/` exports a single `async def run(ticket, scenario, cfg, log, set_status, set_progress)` function. The three helpers available everywhere:
 
 ```python
 log("info" | "success" | "warn" | "error", step_name, message)
-set_status(step_name, "running" | "completed" | "failed" | "skipped", hitl="CP-N")
+set_status(step_name, "running" | "awaiting_approval" | "completed" | "failed" | "skipped", hitl="CP-N")
+set_progress(step_name, "Short description of current sub-operation...")
 ```
+
+Steps with a HITL checkpoint end with `awaiting_approval` (not `completed`). The full workflow pauses there until the user approves via the dashboard. Steps without a checkpoint (Phase 7) end with `completed` directly.
 
 Example — adding a Slack notification at the end of Phase 6:
 ```python
-# steps/phase6.py  (after the Jira transition block)
+# steps/phase6.py  (after the Jira transition block, before the final set_status call)
 import httpx
 slack_url = os.getenv("SLACK_WEBHOOK_URL", "")
 if slack_url:
+    set_progress(STEP, "Sending Slack notification...")
     async with httpx.AsyncClient() as hc:
         await hc.post(slack_url, json={"text": f":white_check_mark: {ticket} CI/CD passed on {build_type}."})
     log("info", STEP, "Slack notification sent.")
@@ -177,16 +206,16 @@ if slack_url:
 
 ### High priority
 
-- **Blocking HITL checkpoint UI** — add an `"awaiting_approval"` status that pauses the workflow until the human clicks Approve or Reject in the dashboard. CP-6, CP-7, CP-8 should be hard blocks, not just log warnings. Requires a new `/approve/{step}` endpoint and a modal panel in `app.py`.
 - **Per-scenario step routing** — Scenarios B–F skip or reorder phases (Scenario C skips test design; Scenario F runs Phase 0 twice for CMS and EM). Add a `SCENARIO_STEP_MAP` dict in `api.py` so `_run_full_workflow` uses the right subset per scenario.
 - **CP-5M manual test execution UI** — for manual test cases, expose each step via the dashboard with Pass/Fail buttons and automatic screenshot capture on failure.
+- **Abort button** — add a `POST /abort` endpoint that sets a cancellation flag and fires any pending `_approval_events` as rejections, plus an Abort button visible while running or awaiting approval.
 
 ### Medium priority
 
 - **Execution report panel** — parse `{ticket}-execution-report.json` and render a table of test results (PASS / HEALED / FAILED / MANUAL-FAIL) as a dedicated tab in the dashboard.
 - **Session history browser** — artifacts are already archived to `artifacts/YYYY-MM-DD-{ticket}/`; add a "Past Runs" tab that lists and opens them.
-- **Abort button** — add a `POST /abort` endpoint that sets a cancellation flag, plus an Abort button in the UI visible while a workflow is running.
 - **Zephyr execution ID tracking** — store the Zephyr `execution_id` returned by Phase 2 in `workflow_state.json` so Phase 6 can update the correct execution record rather than logging a placeholder.
+- **HITL approval notes** — extend `POST /approve/{step}` to accept an optional `notes` field; store it in step state and surface it in the log so the human's review comments are preserved.
 
 ### Lower priority
 
